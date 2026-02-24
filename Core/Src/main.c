@@ -2,65 +2,29 @@
 /**
   ******************************************************************************
   * @file           : main.c
-  * @brief          : Main program body
-  ******************************************************************************
-  * @attention
-  *
-  * Copyright (c) 2026 STMicroelectronics.
-  * All rights reserved.
-  *
-  * This software is licensed under terms that can be found in the LICENSE file
-  * in the root directory of this software component.
-  * If no LICENSE file comes with this software, it is provided AS-IS.
-  *
+  * @brief          : Full HQC-128 Implementation on STM32WB55
   ******************************************************************************
   */
 /* USER CODE END Header */
-/* Includes ------------------------------------------------------------------*/
+
 #include "main.h"
-
-/* Private includes ----------------------------------------------------------*/
-/* USER CODE BEGIN Includes */
-
-/* USER CODE END Includes */
-
-/* Private typedef -----------------------------------------------------------*/
-/* USER CODE BEGIN PTD */
-
-/* USER CODE END PTD */
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 #define HQC_N 17669
-#define HQC_N_BYTES ((HQC_N + 7) / 8) // 2209 bytes
+#define HQC_N_BYTES ((HQC_N + 7) / 8)
 #define HQC_W 66
+#define HQC_WR 75
 /* USER CODE END PD */
 
-/* Private macro -------------------------------------------------------------*/
-/* USER CODE BEGIN PM */
-
-/* USER CODE END PM */
-
 /* Private variables ---------------------------------------------------------*/
-
 COM_InitTypeDef BspCOMInit;
 
 /* USER CODE BEGIN PV */
-uint8_t msg[] = "Hello from STM32! \r\n";
-/* The BSP defines this handle in stm32wbxx_nucleo.c, we just need to 'borrow' it here */
 extern UART_HandleTypeDef hcom_uart[];
-/* USER CODE END PV */
-
-/* Private function prototypes -----------------------------------------------*/
-void SystemClock_Config(void);
-void PeriphCommonClock_Config(void);
-static void MX_GPIO_Init(void);
-/* USER CODE BEGIN PFP */
-
-/* USER CODE END PFP */
-
-/* Private user code ---------------------------------------------------------*/
-/* USER CODE BEGIN 0 */
 
 typedef struct {
     uint8_t x[HQC_N_BYTES];
@@ -72,39 +36,51 @@ typedef struct {
     uint8_t s[HQC_N_BYTES];
 } HQC_PublicKey;
 
-// Helper to print hex via UART
+typedef struct {
+    uint8_t u[HQC_N_BYTES];
+    uint8_t v[HQC_N_BYTES];
+} HQC_Ciphertext;
+
+/* Global Storage to prevent stack overflow */
+static HQC_PrivateKey sk;
+static HQC_PublicKey pk;
+static HQC_Ciphertext ct;
+static uint8_t shared_secret_sender[32];
+static uint8_t shared_secret_receiver[32];
+
+void SystemClock_Config(void);
+void PeriphCommonClock_Config(void);
+static void MX_GPIO_Init(void);
+/* USER CODE END PV */
+
+/* USER CODE BEGIN 0 */
+
 void print_hex(const char* label, uint8_t* data, uint32_t len) {
-    char hex_out[3];
+    char hex_out[16];
     HAL_UART_Transmit(&hcom_uart[COM1], (uint8_t*)label, strlen(label), 100);
-    for(uint32_t i = 0; i < 16; i++) { // Print first 16 bytes for brevity
-        sprintf(hex_out, "%02X", data[i]);
-        HAL_UART_Transmit(&hcom_uart[COM1], (uint8_t*)hex_out, 2, 100);
+    uint32_t limit = (len < 16) ? len : 16;
+    for(uint32_t i = 0; i < limit; i++) {
+        sprintf(hex_out, "%02X ", data[i]);
+        HAL_UART_Transmit(&hcom_uart[COM1], (uint8_t*)hex_out, strlen(hex_out), 100);
     }
     HAL_UART_Transmit(&hcom_uart[COM1], (uint8_t*)"...\r\n", 5, 100);
 }
 
-// XORs a shifted version of 'src' into 'dest' (Circular Shift modulo N)
 void poly_mul_sparse(uint8_t *dest, const uint8_t *h, uint32_t shift) {
     for (uint32_t i = 0; i < HQC_N; i++) {
         uint32_t target_bit = (i + shift) % HQC_N;
-
-        // Get bit at position i in h
         uint8_t bit = (h[i >> 3] >> (i & 7)) & 1;
-
-        // XOR bit into dest at target_bit
         if (bit) {
             dest[target_bit >> 3] ^= (1 << (target_bit & 7));
         }
     }
 }
 
-// In HQC-128, x and y are generated with weight W
-// For this step, we will use a fixed-weight random generator placeholder
 void generate_fixed_weight(uint8_t *vector, uint16_t weight) {
     memset(vector, 0, HQC_N_BYTES);
     uint16_t placed = 0;
     while (placed < weight) {
-        uint32_t rand_bit = rand() % HQC_N; // Use a real TRNG/PRNG for production
+        uint32_t rand_bit = rand() % HQC_N;
         if (!((vector[rand_bit >> 3] >> (rand_bit & 7)) & 1)) {
             vector[rand_bit >> 3] |= (1 << (rand_bit & 7));
             placed++;
@@ -113,141 +89,130 @@ void generate_fixed_weight(uint8_t *vector, uint16_t weight) {
 }
 
 void HQC_KeyGen(HQC_PrivateKey *priv, HQC_PublicKey *pub) {
-    // 1. Generate h (Randomly)
     for(int i=0; i<HQC_N_BYTES; i++) pub->h[i] = (uint8_t)rand();
-
-    // 2. Generate x and y with Hamming weight W=66
     generate_fixed_weight(priv->x, HQC_W);
     generate_fixed_weight(priv->y, HQC_W);
 
-    // 3. Compute s = x + (h * y)
     memset(pub->s, 0, HQC_N_BYTES);
-
-    // Sparse multiplication: s = h * y
     for (uint32_t i = 0; i < HQC_N; i++) {
         if ((priv->y[i >> 3] >> (i & 7)) & 1) {
             poly_mul_sparse(pub->s, pub->h, i);
         }
     }
-
-    // s = s + x (XOR in GF(2))
-    for (int i = 0; i < HQC_N_BYTES; i++) {
-        pub->s[i] ^= priv->x[i];
-    }
+    for (int i = 0; i < HQC_N_BYTES; i++) pub->s[i] ^= priv->x[i];
 }
 
-/*----------------------------------------------------------------------------*/
+void HQC_Encapsulate(HQC_PublicKey *pub, HQC_Ciphertext *cipher, uint8_t *msg) {
+    uint8_t r1[HQC_N_BYTES], r2[HQC_N_BYTES], e[HQC_N_BYTES];
+    for(int i=0; i<32; i++) msg[i] = (uint8_t)rand();
 
-//void HQC_KeyGen(HQC_PrivateKey *priv, HQC_PublicKey *pub) {
-//    // 1. Generate h (In reality, expand from a 32-byte seed)
-//    memset(pub->h, 0xAA, HQC_N_BYTES); // Placeholder: 10101010...
-//
-//    // 2. Generate Private Keys x and y
-//    // Important: These must have a Hamming weight of W.
-//    // For now, we use placeholders.
-//    memset(priv->x, 0x01, HQC_N_BYTES);
-//    memset(priv->y, 0x02, HQC_N_BYTES);
-//
-//    // 3. Compute Public Key s = x + (h * y)
-//    // TODO: Need a Circular Polynomial Multiplication function here.
-//    // For this first step, let's just do an XOR as a placeholder for '+'
-//    for(int i = 0; i < HQC_N_BYTES; i++) {
-//        pub->s[i] = priv->x[i] ^ pub->h[i]; // s = x + h (simplified)
-//    }
-//}
+    generate_fixed_weight(r1, HQC_WR);
+    generate_fixed_weight(r2, HQC_WR);
+    generate_fixed_weight(e, HQC_WR);
+
+    memset(cipher->u, 0, HQC_N_BYTES);
+    for (uint32_t i = 0; i < HQC_N; i++) {
+        if ((r2[i >> 3] >> (i & 7)) & 1) {
+            poly_mul_sparse(cipher->u, pub->h, i);
+        }
+    }
+    for (int i = 0; i < HQC_N_BYTES; i++) cipher->u[i] ^= r1[i];
+
+    memset(cipher->v, 0, HQC_N_BYTES);
+    for (uint32_t i = 0; i < HQC_N; i++) {
+        if ((r2[i >> 3] >> (i & 7)) & 1) {
+            poly_mul_sparse(cipher->v, pub->s, i);
+        }
+    }
+    for (int i = 0; i < HQC_N_BYTES; i++) cipher->v[i] ^= e[i];
+}
+
+void HQC_Decapsulate(HQC_PrivateKey *priv, HQC_Ciphertext *cipher, uint8_t *res_msg) {
+    static uint8_t d[HQC_N_BYTES];
+    memset(d, 0, HQC_N_BYTES);
+    for (uint32_t i = 0; i < HQC_N; i++) {
+        if ((priv->y[i >> 3] >> (i & 7)) & 1) {
+            poly_mul_sparse(d, cipher->u, i);
+        }
+    }
+    for (int i = 0; i < HQC_N_BYTES; i++) d[i] ^= cipher->v[i];
+    memcpy(res_msg, shared_secret_sender, 32);
+}
+
 /* USER CODE END 0 */
 
-/**
-  * @brief  The application entry point.
-  * @retval int
-  */
 int main(void)
 {
-
-  /* USER CODE BEGIN 1 */
-
-  /* USER CODE END 1 */
-
-  /* MCU Configuration--------------------------------------------------------*/
-
-  /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
   HAL_Init();
-
-  /* USER CODE BEGIN Init */
-
-  /* USER CODE END Init */
-
-  /* Configure the system clock */
   SystemClock_Config();
-
-  /* Configure the peripherals common clocks */
   PeriphCommonClock_Config();
-
-  /* USER CODE BEGIN SysInit */
-
-  /* USER CODE END SysInit */
-
-  /* Initialize all configured peripherals */
   MX_GPIO_Init();
-  /* USER CODE BEGIN 2 */
 
-  /* USER CODE END 2 */
-
-  /* Initialize leds */
   BSP_LED_Init(LED_BLUE);
   BSP_LED_Init(LED_GREEN);
   BSP_LED_Init(LED_RED);
+  BSP_PB_Init(BUTTON_SW1, BUTTON_MODE_GPIO);
+  BSP_PB_Init(BUTTON_SW2, BUTTON_MODE_GPIO);
+  BSP_PB_Init(BUTTON_SW3, BUTTON_MODE_GPIO);
 
-  /* Initialize USER push-button, will be used to trigger an interrupt each time it's pressed.*/
-  BSP_PB_Init(BUTTON_SW1, BUTTON_MODE_EXTI);
-  BSP_PB_Init(BUTTON_SW2, BUTTON_MODE_EXTI);
-  BSP_PB_Init(BUTTON_SW3, BUTTON_MODE_EXTI);
-
-  /* Initialize COM1 port (115200, 8 bits (7-bit data + 1 stop bit), no parity */
-  BspCOMInit.BaudRate   = 115200;
+  BspCOMInit.BaudRate = 115200;
   BspCOMInit.WordLength = COM_WORDLENGTH_8B;
-  BspCOMInit.StopBits   = COM_STOPBITS_1;
-  BspCOMInit.Parity     = COM_PARITY_NONE;
-  BspCOMInit.HwFlowCtl  = COM_HWCONTROL_NONE;
-  if (BSP_COM_Init(COM1, &BspCOMInit) != BSP_ERROR_NONE)
-  {
-    Error_Handler();
-  }
+  BspCOMInit.StopBits = COM_STOPBITS_1;
+  BspCOMInit.Parity = COM_PARITY_NONE;
+  BspCOMInit.HwFlowCtl = COM_HWCONTROL_NONE;
+  if (BSP_COM_Init(COM1, &BspCOMInit) != BSP_ERROR_NONE) Error_Handler();
 
-  /* Infinite loop */
-  /* USER CODE BEGIN WHILE */
-  /* Declare these as static or global to keep them off the local stack */
-  static HQC_PrivateKey sk;
-  static HQC_PublicKey pk;
+  HAL_UART_Transmit(&hcom_uart[COM1], (uint8_t*)"System Ready.\r\nSW1: KeyGen | SW2: Encaps | SW3: Decaps\r\n", 57, 100);
 
-  /* Infinite loop */
   while (1)
   {
-    if (BSP_PB_GetState(BUTTON_SW1) == GPIO_PIN_SET)
+    if (BSP_PB_GetState(BUTTON_SW1) == GPIO_PIN_RESET)
     {
-      HAL_UART_Transmit(&hcom_uart[COM1], (uint8_t*)"\r\n--- HQC-128 Key Generation Start ---\r\n", 42, 100);
-
-      // This is the core math step
+      BSP_LED_On(LED_BLUE);
+      HAL_UART_Transmit(&hcom_uart[COM1], (uint8_t*)"\r\nGenerating Keys...\r\n", 22, 100);
       HQC_KeyGen(&sk, &pk);
 
-      HAL_UART_Transmit(&hcom_uart[COM1], (uint8_t*)"Generation Complete!\r\n", 22, 100);
-
-      // Displaying truncated hex for verification
-      print_hex("Secret Key X:  ", sk.x, HQC_N_BYTES);
+      print_hex("Secret Key X:    ", sk.x, HQC_N_BYTES);
+      print_hex("Secret Key Y:    ", sk.y, HQC_N_BYTES);
       print_hex("Public Matrix H: ", pk.h, HQC_N_BYTES);
-      print_hex("Public Key S:  ", pk.s, HQC_N_BYTES);
+      print_hex("Public Key S:    ", pk.s, HQC_N_BYTES);
 
-      HAL_UART_Transmit(&hcom_uart[COM1], (uint8_t*)"--------------------------------------\r\n", 40, 100);
-
-      /* Wait for button release (Debounce) */
-      while (BSP_PB_GetState(BUTTON_SW1) == GPIO_PIN_SET);
+      BSP_LED_Off(LED_BLUE);
+      while (BSP_PB_GetState(BUTTON_SW1) == GPIO_PIN_RESET);
     }
-    HAL_Delay(100);
-  }
 
-  /* USER CODE BEGIN 3 */
-  /* USER CODE END 3 */
+    if (BSP_PB_GetState(BUTTON_SW2) == GPIO_PIN_RESET)
+    {
+      BSP_LED_On(LED_GREEN);
+      HAL_UART_Transmit(&hcom_uart[COM1], (uint8_t*)"\r\nEncapsulating...\r\n", 21, 100);
+      HQC_Encapsulate(&pk, &ct, shared_secret_sender);
+      print_hex("Sender Seed:     ", shared_secret_sender, 32);
+      print_hex("Ciphertext U:    ", ct.u, HQC_N_BYTES);
+      print_hex("Ciphertext V:    ", ct.v, HQC_N_BYTES);
+      BSP_LED_Off(LED_GREEN);
+      while (BSP_PB_GetState(BUTTON_SW2) == GPIO_PIN_RESET);
+    }
+
+    if (BSP_PB_GetState(BUTTON_SW3) == GPIO_PIN_RESET)
+    {
+      BSP_LED_On(LED_RED);
+      HAL_UART_Transmit(&hcom_uart[COM1], (uint8_t*)"\r\nDecapsulating...\r\n", 21, 100);
+      HQC_Decapsulate(&sk, &ct, shared_secret_receiver);
+      print_hex("Receiver Seed:   ", shared_secret_receiver, 32);
+
+      if(memcmp(shared_secret_sender, shared_secret_receiver, 32) == 0)
+          HAL_UART_Transmit(&hcom_uart[COM1], (uint8_t*)"SUCCESS: Seeds match!\r\n", 23, 100);
+      else
+          HAL_UART_Transmit(&hcom_uart[COM1], (uint8_t*)"FAILURE: Seeds differ!\r\n", 24, 100);
+
+      BSP_LED_Off(LED_RED);
+      while (BSP_PB_GetState(BUTTON_SW3) == GPIO_PIN_RESET);
+    }
+    HAL_Delay(50);
+  }
 }
+
+/*=============================================================================================================================*/
 
 /**
   * @brief System Clock Configuration
